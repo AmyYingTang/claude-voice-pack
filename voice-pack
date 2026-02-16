@@ -1,0 +1,262 @@
+#!/bin/bash
+# 🎀 Claude Code Voice Pack - CLI Manager
+#
+# Usage:
+#   voice-pack on              Enable voice feedback
+#   voice-pack off             Disable voice feedback
+#   voice-pack use <pack>      Switch to a different sound pack
+#   voice-pack list            Show available packs and current status
+#   voice-pack preview [pack]  Preview all sounds in a pack
+#   voice-pack test <event>    Test a single event (complete/notification/tool_use/error)
+#   voice-pack install         Install hooks into Claude Code settings
+#   voice-pack uninstall       Remove hooks from Claude Code settings
+
+set -e
+
+VOICE_PACK_DIR="$(cd "$(dirname "$0")" && pwd)"
+CONFIG_FILE="$VOICE_PACK_DIR/config.json"
+PACKS_DIR="$VOICE_PACK_DIR/packs"
+
+# Ensure config exists
+if [ ! -f "$CONFIG_FILE" ]; then
+  echo '{"enabled": true, "active_pack": "default"}' > "$CONFIG_FILE"
+fi
+
+# Colors
+PINK='\033[38;5;213m'
+GREEN='\033[32m'
+DIM='\033[2m'
+BOLD='\033[1m'
+RESET='\033[0m'
+
+case "${1:-help}" in
+
+  on)
+    jq '.enabled = true' "$CONFIG_FILE" > "$CONFIG_FILE.tmp" && mv "$CONFIG_FILE.tmp" "$CONFIG_FILE"
+    echo -e "${PINK}🎀${RESET} Voice pack ${GREEN}enabled${RESET}"
+    ;;
+
+  off)
+    jq '.enabled = false' "$CONFIG_FILE" > "$CONFIG_FILE.tmp" && mv "$CONFIG_FILE.tmp" "$CONFIG_FILE"
+    echo -e "${PINK}🎀${RESET} Voice pack disabled"
+    ;;
+
+  use)
+    PACK="$2"
+    if [ -z "$PACK" ]; then
+      echo "Usage: voice-pack use <pack_name>"
+      echo "Run 'voice-pack list' to see available packs."
+      exit 1
+    fi
+    if [ ! -d "$PACKS_DIR/$PACK" ]; then
+      echo "❌ Pack '$PACK' not found in $PACKS_DIR/"
+      echo "Available packs:"
+      ls "$PACKS_DIR" 2>/dev/null || echo "  (none - run generate-sounds.sh first)"
+      exit 1
+    fi
+    jq --arg p "$PACK" '.active_pack = $p' "$CONFIG_FILE" > "$CONFIG_FILE.tmp" && mv "$CONFIG_FILE.tmp" "$CONFIG_FILE"
+    echo -e "${PINK}🎀${RESET} Switched to pack: ${BOLD}$PACK${RESET}"
+    ;;
+
+  list)
+    echo -e "${PINK}🎀 Claude Code Voice Pack${RESET}"
+    echo ""
+
+    ACTIVE=$(jq -r '.active_pack // "none"' "$CONFIG_FILE")
+    ENABLED=$(jq -r '.enabled // false' "$CONFIG_FILE")
+
+    if [ "$ENABLED" = "true" ]; then
+      echo -e "   Status: ${GREEN}enabled${RESET}"
+    else
+      echo -e "   Status: ${DIM}disabled${RESET}"
+    fi
+    echo -e "   Active: ${BOLD}$ACTIVE${RESET}"
+    echo ""
+    echo "   Available packs:"
+
+    if [ -d "$PACKS_DIR" ]; then
+      for pack_dir in "$PACKS_DIR"/*/; do
+        [ -d "$pack_dir" ] || continue
+        pack_name=$(basename "$pack_dir")
+        # Count sounds per event
+        counts=""
+        for event in complete notification tool_use error; do
+          n=$(find "$pack_dir/$event" -type f \( -name "*.mp3" -o -name "*.wav" -o -name "*.aiff" -o -name "*.m4a" \) 2>/dev/null | wc -l | tr -d ' ')
+          if [ "$n" -gt 0 ]; then
+            counts="$counts $event:$n"
+          fi
+        done
+        if [ "$pack_name" = "$ACTIVE" ]; then
+          echo -e "   ${GREEN}▸ $pack_name${RESET} ${DIM}[$counts ]${RESET}"
+        else
+          echo -e "     $pack_name ${DIM}[$counts ]${RESET}"
+        fi
+      done
+    else
+      echo "     (none found - run generate-sounds.sh first)"
+    fi
+    echo ""
+    ;;
+
+  preview)
+    PACK="${2:-$(jq -r '.active_pack' "$CONFIG_FILE")}"
+    if [ ! -d "$PACKS_DIR/$PACK" ]; then
+      echo "❌ Pack '$PACK' not found"
+      exit 1
+    fi
+    echo -e "${PINK}🎀${RESET} Previewing pack: ${BOLD}$PACK${RESET}"
+    echo ""
+    for event in complete notification tool_use error; do
+      event_dir="$PACKS_DIR/$PACK/$event"
+      [ -d "$event_dir" ] || continue
+      files=($(find "$event_dir" -type f \( -name "*.mp3" -o -name "*.wav" -o -name "*.aiff" -o -name "*.m4a" \) 2>/dev/null | sort))
+      [ ${#files[@]} -eq 0 ] && continue
+      echo -e "   ${BOLD}$event${RESET} (${#files[@]} variants):"
+      for f in "${files[@]}"; do
+        fname=$(basename "$f")
+        echo -ne "     ▸ $fname "
+        if command -v afplay &>/dev/null; then
+          afplay "$f" 2>/dev/null
+        elif command -v mpv &>/dev/null; then
+          mpv --no-video --really-quiet "$f" 2>/dev/null
+        fi
+        echo "✓"
+      done
+      echo ""
+    done
+    ;;
+
+  test)
+    EVENT="${2:-complete}"
+    echo -e "${PINK}🎀${RESET} Testing event: ${BOLD}$EVENT${RESET}"
+    bash "$VOICE_PACK_DIR/play.sh" "$EVENT"
+    echo "   (sound played)"
+    ;;
+
+  install)
+    echo -e "${PINK}🎀${RESET} Installing Claude Code hooks..."
+
+    CLAUDE_SETTINGS="$HOME/.claude/settings.json"
+    mkdir -p "$HOME/.claude"
+
+    # Build the hooks config (new format: matcher + hooks array)
+    # See: https://code.claude.com/docs/en/hooks
+    HOOKS_JSON=$(cat <<HOOKS
+{
+  "Notification": [
+    {
+      "matcher": "",
+      "hooks": [
+        {
+          "type": "command",
+          "command": "bash $VOICE_PACK_DIR/play.sh notification"
+        }
+      ]
+    }
+  ],
+  "Stop": [
+    {
+      "matcher": "",
+      "hooks": [
+        {
+          "type": "command",
+          "command": "bash $VOICE_PACK_DIR/play.sh complete"
+        }
+      ]
+    }
+  ],
+  "PostToolUse": [
+    {
+      "matcher": "",
+      "hooks": [
+        {
+          "type": "command",
+          "command": "bash $VOICE_PACK_DIR/play-post-tool.sh"
+        }
+      ]
+    }
+  ]
+}
+HOOKS
+)
+
+    if [ -f "$CLAUDE_SETTINGS" ]; then
+      # Merge hooks into existing settings
+      jq --argjson hooks "$HOOKS_JSON" '.hooks = $hooks' "$CLAUDE_SETTINGS" > "$CLAUDE_SETTINGS.tmp" \
+        && mv "$CLAUDE_SETTINGS.tmp" "$CLAUDE_SETTINGS"
+    else
+      # Create new settings file
+      echo "{}" | jq --argjson hooks "$HOOKS_JSON" '.hooks = $hooks' > "$CLAUDE_SETTINGS"
+    fi
+
+    echo -e "   ${GREEN}✓${RESET} Hooks installed in $CLAUDE_SETTINGS"
+
+    # Install slash command
+    COMMANDS_DIR="$HOME/.claude/commands"
+    mkdir -p "$COMMANDS_DIR"
+    cat > "$COMMANDS_DIR/voice.md" <<CMD
+切换 voice pack 设置。根据用户的 \$ARGUMENTS 执行对应操作：
+- "list": 运行 bash $VOICE_PACK_DIR/voice-pack list
+- "on": 运行 bash $VOICE_PACK_DIR/voice-pack on
+- "off": 运行 bash $VOICE_PACK_DIR/voice-pack off
+- "use <pack名>": 运行 bash $VOICE_PACK_DIR/voice-pack use <pack名>
+- "preview": 运行 bash $VOICE_PACK_DIR/voice-pack preview
+- "test <事件名>": 运行 bash $VOICE_PACK_DIR/voice-pack test <事件名>
+
+直接执行对应的 bash 命令，不需要额外解释。
+CMD
+    echo -e "   ${GREEN}✓${RESET} Slash command installed: /voice"
+    echo ""
+    echo "   Hooks configured:"
+    echo "     • Notification  → play notification sound"
+    echo "     • Stop          → play complete sound"
+    echo "     • PostToolUse   → play error sound (on failure)"
+    echo ""
+    echo "   Slash command:"
+    echo "     • /voice list | on | off | use <pack> | preview | test <event>"
+    echo ""
+    echo "   Restart Claude Code for changes to take effect."
+    ;;
+
+  uninstall)
+    echo -e "${PINK}🎀${RESET} Removing Claude Code hooks..."
+    CLAUDE_SETTINGS="$HOME/.claude/settings.json"
+    if [ -f "$CLAUDE_SETTINGS" ]; then
+      jq 'del(.hooks)' "$CLAUDE_SETTINGS" > "$CLAUDE_SETTINGS.tmp" \
+        && mv "$CLAUDE_SETTINGS.tmp" "$CLAUDE_SETTINGS"
+      echo -e "   ${GREEN}✓${RESET} Hooks removed from $CLAUDE_SETTINGS"
+    else
+      echo "   No settings file found, nothing to remove."
+    fi
+
+    # Remove slash command
+    VOICE_CMD="$HOME/.claude/commands/voice.md"
+    if [ -f "$VOICE_CMD" ]; then
+      rm "$VOICE_CMD"
+      echo -e "   ${GREEN}✓${RESET} Slash command /voice removed"
+    fi
+    ;;
+
+  help|--help|-h|*)
+    echo -e "${PINK}🎀 Claude Code Voice Pack${RESET}"
+    echo ""
+    echo "Usage: voice-pack <command> [args]"
+    echo ""
+    echo "Commands:"
+    echo "  on                Enable voice feedback"
+    echo "  off               Disable voice feedback"
+    echo "  use <pack>        Switch sound pack"
+    echo "  list              Show packs & status"
+    echo "  preview [pack]    Listen to all sounds"
+    echo "  test <event>      Test single event (complete/notification/tool_use/error)"
+    echo "  install           Install hooks into Claude Code"
+    echo "  uninstall         Remove hooks from Claude Code"
+    echo ""
+    echo "Quick start:"
+    echo "  1. ./generate-sounds.sh     # Create sound files"
+    echo "  2. voice-pack install       # Hook into Claude Code"
+    echo "  3. voice-pack use default   # Pick your style"
+    echo "  4. voice-pack on            # Enable!"
+    echo ""
+    ;;
+esac
